@@ -1,0 +1,38 @@
+#!/bin/bash
+
+# Expected processes
+PROCESSES="ndmcmgr|default_config.ser|cdfa"
+
+# Get process list safely
+if ! ps_output=$(ps -ef 2>/dev/null); then
+    echo "ERROR: Failed to execute ps command"
+    exit 3
+fi
+
+# Count matching processes
+count=$(echo "$ps_output" | grep -E "$PROCESSES" | grep -v grep | wc -l)
+
+# Validate count is numeric
+case "$count" in
+    ''|*[!0-9]*)
+        echo "ERROR: Unable to determine process count"
+        exit 3
+        ;;
+esac
+
+# Check expected count
+if [ "$count" -ne 3 ]; then
+    echo "ERROR: Expected 3 processes (ndmcmgr, default_config.ser, cdfa), found $count"
+
+    for proc in ndmcmgr default_config.ser cdfa
+    do
+        if ! echo "$ps_output" | grep -q "$proc"; then
+            echo "Process not running: $proc"
+        fi
+    done
+
+    exit 3
+fi
+
+echo "SUCCESS: All 3 processes are running"
+exit 0
