@@ -1,0 +1,156 @@
+#!/bin/sh
+
+CONFIG_FILE="config.cfg"
+LOG_FILE="recon_check.log"
+
+if [ $# -ne 1 ]; then
+    echo "Usage: $0 <INTERFACE_NAME>"
+    exit 1
+fi
+
+TARGET_IFACE="$1"
+
+log() {
+    echo "`date '+%Y-%m-%d %H:%M:%S'` - $*" >> "$LOG_FILE"
+}
+
+# Normalize any numeric value:
+# - remove spaces/tabs/CR/LF
+# - keep only digits
+# - remove leading zeros
+normalize_number() {
+    val="$1"
+
+    val=`echo "$val" | tr -d '\r\n\t ' | sed 's/[^0-9]//g'`
+
+    if [ -z "$val" ]; then
+        echo ""
+        return
+    fi
+
+    expr "$val" + 0 2>/dev/null
+}
+
+get_murex_value() {
+    file="$1"
+
+    val=`grep -i 'rowcount=' "$file" 2>/dev/null | head -1 | awk -F= '{print $2}'`
+
+    normalize_number "$val"
+}
+
+get_hub_value() {
+    file="$1"
+
+    val=`grep -i '^OriFileRowCount[[:space:]]*=' "$file" 2>/dev/null | head -1 | awk -F= '{print $2}'`
+
+    normalize_number "$val"
+}
+
+FOUND_SECTION=0
+
+while IFS= read -r line
+do
+    case "$line" in
+        \#*)
+            header="${line#\#}"
+
+            if [ "$header" = "$TARGET_IFACE" ]; then
+                FOUND_SECTION=1
+                continue
+            fi
+
+            if [ $FOUND_SECTION -eq 1 ]; then
+                break
+            fi
+            ;;
+    esac
+
+    [ $FOUND_SECTION -eq 0 ] && continue
+    [ -z "$line" ] && break
+
+    iface=`echo "$line" | awk -F'|' '{print $1}'`
+    murex_file=`echo "$line" | awk -F'|' '{print $2}'`
+    hub_file=`echo "$line" | awk -F'|' '{print $3}'`
+    archive_dir=`echo "$line" | awk -F'|' '{print $4}'`
+    skiprows=`echo "$line" | awk -F'|' '{print $5}'`
+
+    log "Processing interface: $iface"
+
+    if [ ! -f "$murex_file" ]; then
+        log "ERROR: Missing Murex file [$murex_file]"
+        exit 1
+    fi
+
+    if [ ! -f "$hub_file" ]; then
+        log "ERROR: Missing HUB feedback file [$hub_file]"
+        exit 1
+    fi
+
+    if ! grep -qi '^OriFileRowCount' "$hub_file"; then
+        log "ERROR: OriFileRowCount not found in [$hub_file]"
+        exit 1
+    fi
+
+    murex_val=`get_murex_value "$murex_file"`
+    hub_val=`get_hub_value "$hub_file"`
+
+    echo "$murex_val" | grep -q '^[0-9][0-9]*$' || {
+        log "ERROR: Invalid Murex row count [$murex_val]"
+        exit 1
+    }
+
+    echo "$hub_val" | grep -q '^[0-9][0-9]*$' || {
+        log "ERROR: Invalid OriFileRowCount [$hub_val]"
+        exit 1
+    }
+
+    echo "$skiprows" | grep -q '^[0-9][0-9]*$' || {
+        log "ERROR: Invalid skiprows value [$skiprows]"
+        exit 1
+    }
+
+    diff=`expr "$murex_val" - "$hub_val" - "$skiprows" 2>/dev/null`
+
+    echo "$diff" | grep -q '^-*[0-9][0-9]*$' || {
+        log "ERROR: Invalid arithmetic result"
+        log "murex=$murex_val hub=$hub_val skiprows=$skiprows diff=$diff"
+        exit 1
+    }
+
+    log "murex=$murex_val hub=$hub_val skiprows=$skiprows diff=$diff"
+
+    if [ "$diff" -ne 0 ]; then
+        log "FAILED: Reconciliation mismatch. diff=$diff"
+        exit 1
+    fi
+
+    ts=`date '+%Y%m%d_%H%M%S'`
+
+    murex_base=`basename "$murex_file"`
+    hub_base=`basename "$hub_file"`
+
+    murex_new="${murex_base%.*}_$ts.${murex_base##*.}"
+    hub_new="${hub_base%.*}_$ts.${hub_base##*.}"
+
+    if ! mv "$murex_file" "$archive_dir/$murex_new"; then
+        log "ERROR: Failed to archive $murex_file"
+        exit 1
+    fi
+
+    if ! mv "$hub_file" "$archive_dir/$hub_new"; then
+        log "ERROR: Failed to archive $hub_file"
+        exit 1
+    fi
+
+    log "SUCCESS: archived $iface as $murex_new and $hub_new"
+
+done < "$CONFIG_FILE"
+
+if [ $FOUND_SECTION -eq 0 ]; then
+    log "ERROR: Interface section [$TARGET_IFACE] not found in config"
+    exit 1
+fi
+
+echo "Processing completed for interface: $TARGET_IFACE"
+exit 0
