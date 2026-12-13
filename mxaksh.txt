@@ -1,0 +1,2256 @@
+#!/bin/ksh
+
+cd `dirname $0`
+typeset BIN_DIR=`pwd`
+typeset APP_NAME=`basename $0`
+typeset DATE_TIME=`date '+%Y%m%d_%H%M%S'`
+typeset DATE_LOG=`date '+%Y%m%d'`
+typeset LOCAL_HOST=`hostname -s`
+typeset -u LOCAL_HOST_UPPER=$LOCAL_HOST
+typeset LOCAL_HOST_FULL=`host $LOCAL_HOST | awk '{print $1}'`
+
+typeset SMP_APP="/proj/mpe/app/softwares/smp/live/bin/smp_app.sh"
+
+HEAP_256="-j:-Xms128M -j:-Xmx256M"
+HEAP_512="-j:-Xms256M -j:-Xmx512M"
+HEAP_1024="-j:-Xms256M -j:-Xmx1024M"
+MDCS_JVM_ARGS="-j:-Xms128M -j:-Xmx1024M"
+# prevent pre-loading SMP passwords, we'll load them later when we need them
+SMP_PRELOAD_DISABLE=1
+
+. $BIN_DIR/../../../../.anz_profile
+if [ $? -ne 0 ] ; then
+  echo "Error: Unable to Set the environment"
+  exit 1
+fi
+
+. ./functions
+if [ $? -ne 0 ] ; then
+  echo "Error: Unable to Set Functions"
+  exit 1
+fi
+
+cleanparams "$@"
+typeset ARGS=$CLEANPARAMS
+
+typeset lmx="./launchmxj.app"
+typeset LMX_DIR=$MXE_MX_DIR
+typeset LMX_LOG_DIR="$MXE_MX_DIR/logs"
+typeset ANZ_DIR="$MXE_HOME_DIR/anz"
+
+if [ ! -x $LMX_DIR/$lmx ] ; then
+  echo "Error: Unable to find executable $lmx in $LMX_DIR. Assuming Failure"
+  echo ""
+  exit 1
+fi
+
+#set number
+
+function usage {
+  echo ""
+  echo "Usage: $APP_NAME -a <start|stop|restart|status> -s <service> [-f] [-V] [-v] [-m] [-l <log file>] [-h]"
+  echo ""
+  echo " -a <action>   : Action to perform. Valid Values: start stop restart status"
+  echo " -s <service>  : Service to perform action against."
+  echo " (-f)          : Force Start. (/MXJ_FORCE_LAUNCHER_STARTUP:Y)."
+  echo " [-l <logFile>]: Log File."
+  echo " (-V)          : Run on VCS Mode. No messages out. Returns VCS Return Codes."
+  echo " (-v)          : Verbose Mode. (Debug only)."
+  echo " (-m)          : Execute kill-switch process in non-prod environment."
+  echo "               : Without this param the kill-switch process will be skipped in non-prod."
+  echo "               : This param is irrelevant for prod, because kill-switch process will always get executed in prod."
+  echo " (-B)          : Disable BL host validation. Currently valid only for triparty services."
+  echo "               : Should only be used when called from VCS."
+  echo " (-h)          : Prints this Help."
+  echo "Purpose: "
+  echo "  To start/stop environment $MXE_NAME"
+  echo "  Usage Example: $0 -a stop -s mx"
+  echo "  Usage Example: $0 -a restart -s loginimpl"
+  echo "Available Services: "
+  echo "        fs (file Server)"
+  echo "        zookeeper"
+  echo "        xmls (Xml Server)"
+  echo "        tlshub1 (TLS Hub1)"
+  echo "        tlshub2 (TLS Hub2)"
+  echo "        launcherall, loginimpl, dispatcher, pslb, mxsessionlb, mxlock, mandatory, amber, mxml_exchange,"
+  echo "        mxml_worker, mxml_taskslb, mxml_start_task, agentlb, federation, statistics, alert, mxrepositorylb,"
+  echo "        warehouse, mxhibernate, mxireporting, mdcs, activityfeederlb, objectrepositorylb, daplb, printsrv, mdrs, acmx"
+  echo "        mlclts, inventory, sessionmgmt, collateral, lrb, mlc"
+  echo "        dsd, ospinit, osp, vitlb, finparserlb, dealscannerlb, mxorchestrator, bos, bosinit,"
+  echo "        dms_primary, dms_secondary, dms_sec_to_pri, dms_engineslb, stp_bond_loader"
+  echo "Available Service Groups: "
+  echo "        core_primary, core_secondary, BL, CORE, mx ,mlc_services"
+  echo "Version : 1.1.1"
+  echo "For More Details https://confluence.service.anz/pages/viewpage.action?pageId=87690886"
+  echo ""
+}
+
+typeset ACTION=""
+typeset SERVICE=""
+typeset LOG_FILE=""
+typeset VCS=0
+typeset VERBOSE=0
+typeset FORCESTART=0
+typeset MAS_SWITCH=0
+typeset BL_VALIDATE=''
+typeset ACMX_FLAG=0
+typeset FUNCTION_FLAG=0
+
+while getopts "a:s:l:fVvmBh" OPTION
+do
+  case $OPTION in
+    a)
+      ACTION=$OPTARG
+      ;;
+    s)
+      SERVICE=$OPTARG
+      ;;
+    f)
+      FORCESTART=1
+      ;;
+    V)
+      VCS=1
+      ;;
+    v)
+      VERBOSE=1
+      ;;
+    m)
+      MAS_SWITCH=1
+      ;;
+    B)
+      BL_VALIDATE='-B'
+      ;;
+    l)
+      LOG_FILE=$OPTARG
+      ;;
+    h)
+      usage
+      exit 1
+      ;;
+    ?)
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$ACTION" != "start" ] && [ "$ACTION" != "stop" ] && [ "$ACTION" != "restart" ] && [ "$ACTION" != "status" ]; then
+  echo "Error: Invalid parameter -a"
+  usage
+  exit 1
+elif [ "$SERVICE" == "" ]; then
+  echo "Error: Invalid parameter -s"
+  usage
+  exit 1
+fi
+
+if [ "$LOG_FILE" == "" ]; then
+  LOG_FILE="$MXE_LOG_DIR/$APP_NAME.$LOCAL_HOST.$SERVICE.$DATE_LOG.log"
+fi
+
+typeset LOG_DESC="$APP_NAME.$ACTION.$SERVICE($$)"
+typeset local_rc_temp_file="$MXE_LOG_DIR/$APP_NAME.rc.$$.$DATE_TIME.pid"
+typeset RC=0
+
+function setRc {
+  typeset m_l_rc=$1
+  RC=$1
+  echo "$1" > $local_rc_temp_file 2>/dev/null
+}
+
+function cleanMe {
+  echo "Warn: Signal Catched, Killing Childern"
+  kill $(jobs -p) >/dev/null 2>&1
+  exit 1
+}
+
+trap 'cleanMe' SIGINT
+
+function mxaVerb {
+  typeset l_msg="$1"
+  if [ $VERBOSE -eq 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Verb: $l_msg"
+  fi
+}
+
+function whoAmI {
+  typeset -l hosts_lists="$1"
+  typeset -l current_host_lc="$LOCAL_HOST_FULL"
+  typeset h_rslt=`echo "$hosts_lists" | grep "$current_host_lc" | wc -l`
+  if [ "$h_rslt" == "1" ]; then
+    print -- '1'
+  else
+    print -- '0'
+  fi
+}
+
+typeset HOST_TYPE=""
+typeset HOST_DESC=""
+typeset -u LB_CODE=""
+
+function validateHost {
+  typeset my_rc=0
+
+  # Assuming if FS host is same as BL1 then its a single core Environment.
+  if [ "$MXE_MXA_VALID_CORES" != "" ] && [ "$MXE_MXA_VALID_CORES" == "$MXE_MXA_VALID_BL1S" ]; then
+    HOST_TYPE="SINGLE"
+    HOST_DESC="Single Core"
+    LB_CODE="SG"
+  elif [ "$MXE_MXA_VALID_BL1S" != "" ] && [ $(whoAmI $MXE_MXA_VALID_BL1S) == "1" ]; then
+    HOST_TYPE="BL"
+    HOST_DESC="Business Layer 1"
+    LB_CODE="BL1"
+  elif [ "$MXE_MXA_VALID_BL2S" != "" ] && [ $(whoAmI $MXE_MXA_VALID_BL2S) == "1" ]; then
+    HOST_TYPE="BL"
+    HOST_DESC="Business Layer 2"
+    LB_CODE="BL2"
+  elif [ "$MXE_MXA_VALID_BL3S" != "" ] && [ $(whoAmI $MXE_MXA_VALID_BL3S) == "1" ]; then
+    HOST_TYPE="BL"
+    HOST_DESC="Business Layer 3"
+    LB_CODE="BL3"
+  elif [ "$MXE_MXA_VALID_BL4S" != "" ] && [ $(whoAmI $MXE_MXA_VALID_BL4S) == "1" ]; then
+    HOST_TYPE="BL"
+    HOST_DESC="Business Layer 4"
+    LB_CODE="BL4"
+  elif [ "$MXE_MXA_VALID_CORES" != "" ] && [ $(whoAmI $MXE_MXA_VALID_CORES) == "1" ]; then
+    HOST_TYPE="CORE"
+    HOST_DESC="Core"
+    LB_CODE=""
+  else
+    logger $LOG_FILE $LOG_DESC "Error: Unknown Host. Please check Configuration."
+    my_rc=1
+  fi
+
+  if [ $my_rc -eq 0 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: Current Host is $HOST_DESC Server"
+  fi
+
+  return $my_rc
+}
+
+function setGcLogging {
+  typeset -l gc_log_str="$1"
+  typeset gc_log_force="$2"
+  if [ "$MXE_MXA_GC_ENABLED" == "Y" ] || [ "$gc_log_force" == "1" ]; then
+    echo " -j:-Xlog:gc*:file=$MXE_MX_LOG_DIR/GC_${gc_log_str}_${DATE_TIME}.log:time "
+  fi
+}
+
+typeset globalStatusKeys=""
+# Key:<servid>#<stateless|service match string>
+function addStatusKey {
+  typeset key="$1"
+  typeset type="$2"
+
+  if [ "$type" == "" ]; then
+    type="STATE-LESS"
+  fi
+  typeset statuskey="${key}#${type}"
+  statuskey=`echo "$statuskey" | sed 's/ //g'`
+  if [ "$statuskey" != "" ]; then
+    globalStatusKeys="${globalStatusKeys}${statuskey} "
+  fi
+  return 0
+}
+
+function getStatus {
+  typeset filter_flag="$1"
+  typeset l_rc=0
+  typeset isMxFound=0
+  typeset isRunning=0
+
+  for item in $globalStatusKeys
+  do
+    typeset -u match=`echo "$item" | cut -d'#' -f2`
+    if [ "$match" != "STATE-LESS" ]; then
+      isMxFound=1
+    fi
+  done
+
+  typeset noneRunning=0
+  typeset match3=""
+  typeset name=""
+  logger $LOG_FILE $LOG_DESC "Info: Getting Status against '$SERVICE'"
+  for item in $globalStatusKeys
+  do
+    item=`echo "$item" | sed 's/~//g'`
+    name=`echo "$item" | cut -d'#' -f1`
+    match3=`echo "$item" | cut -d'#' -f2`
+
+    typeset logmsg=""
+    typeset isSRunning=0
+    if [ "$match3" == "STATE-LESS" ]; then
+      logmsg="Action '$ACTION' performed on Stateless Service '$name'"
+    elif [ $noneRunning -eq 1 ]; then
+      logmsg="Service '$name' Not Running"
+      l_rc=1
+    else
+      typeset lv_pid_file="$LMX_LOG_DIR/${LOCAL_HOST}.${match3}.pid"
+      if [ -f $lv_pid_file ]; then
+        typeset rpid=`cat $lv_pid_file`
+        typeset found=`ps -fp $rpid | grep $rpid`
+        if [ "$found" != "" ]; then
+          logmsg="Service '$name' Running on server ${LOCAL_HOST} with PID: $rpid"
+          isRunning=1
+          isSRunning=1
+        else
+          logmsg="Service '$name' Pid File exists, But PID not Running. Assuming Failure"
+          l_rc=1
+          # Cleaning Pid File
+          $lmx -s >/dev/null 2>&1
+        fi
+      else
+        logmsg="Service '$name' Not Running on $LOCAL_HOST"
+        l_rc=1
+      fi
+    fi
+
+    if [ "$filter_flag" == "1" ]; then
+      if [ $isSRunning -eq 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Info: $logmsg"
+      else
+        logger $LOG_FILE $LOG_DESC "Error: $logmsg"
+      fi
+    else
+      if [ $isSRunning -eq 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Error: $logmsg"
+      else
+        logger $LOG_FILE $LOG_DESC "Info: $logmsg"
+      fi
+    fi
+    sleep 0.1
+  done
+
+  if [ "$filter_flag" == "1" ]; then
+    # Expecting rc as 1 in case any service is running. Expecting all stopped now
+    if [ $isRunning -eq 0 ]; then
+      l_rc=0
+    else
+      l_rc=1
+    fi
+  fi
+  globalStatusKeys=""
+  return $l_rc
+}
+
+typeset RUN_HOST=""
+typeset SKIPFORCE=0
+
+function startMxLauncher {
+  typeset CMD="$1"
+  typeset MSG="$2"
+  typeset WT="$3"
+  typeset MWT="$4"
+
+  typeset TRC=0
+  typeset skipMe=0
+  typeset maxStartWaitExceedTime=300
+
+  if [ "$MWT" != "" ]; then
+    let "maxStartWaitExceedTime = $maxStartWaitExceedTime + $MWT"
+  fi
+
+  if [ "$RUN_HOST" != "" ]; then
+    typeset amIcurrent=`echo "$RUN_HOST" | grep $LOCAL_HOST | wc -l`
+    if [ "$amIcurrent" == "0" ]; then
+      logger $LOG_FILE $LOG_DESC "Warn: I am not $RUN_HOST. Skipping start"
+      skipMe=1
+    fi
+  fi
+
+  typeset localPidF=$
+  if [ "$localPidF" == "" ]; then
+    localPidF=$$
+  fi
+
+  typeset tmp_log_file="$MXE_LOG_DIR/$APP_NAME.mxlauncher.$$.$localPidF.$DATE_TIME.log.tmp"
+  if [ $FORCESTART -eq 1 ] && [ $SKIPFORCE -eq 0 ]; then
+    CMD="$CMD /MXJ_FORCE_LAUNCHER_STARTUP:Y"
+  fi
+
+  if [ $skipMe -eq 0 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: Starting Launcher/Service $MSG"
+    mxaVerb "Running Command : $CMD"
+    timeout $maxStartWaitExceedTime $CMD > $tmp_log_file 2>&1
+    TRC=$?
+
+    if [ $TRC -eq 124 ]; then
+      logger $LOG_FILE $LOG_DESC "Error: Launcher/Service '$MSG' exceeded max wait time. Assuming Failure"
+    elif [ $TRC -eq 0 ]; then
+      if [ "$WT" != "" ]; then
+        logger $LOG_FILE $LOG_DESC "Info: Waiting $WT Sec for $MSG to start"
+        sleep $WT
+      else
+        logger $LOG_FILE $LOG_DESC "Info: Start completed for $MSG"
+      fi
+      # logger $LOG_FILE $LOG_DESC "Info: $MSG Started Successfully"
+    else
+      grep 'The service already run' $tmp_log_file >/dev/null 2>&1
+      if [ $? -eq 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Warn: Launcher/Service '$MSG' May Already Running"
+        TRC=0
+      else
+        logger $LOG_FILE $LOG_DESC "Error: $MSG Starting Failed"
+        TRC=1
+      fi
+    fi
+  fi
+
+  if [ -f $tmp_log_file ]; then
+    rm -f $tmp_log_file >/dev/null 2>&1
+  fi
+
+  if [ $TRC -ne 0 ]; then
+    setRc 1
+  fi
+
+  RUN_HOST=""
+  SKIPFORCE=0
+  return $TRC
+}
+
+function stopMxLauncher {
+  typeset CMD="$1"
+  typeset MSG="$2"
+  typeset WT="$3"
+
+  typeset TRC=0
+  typeset maxWaitExceedTime=180
+
+  if [ "$WT" != "" ]; then
+    let "maxWaitExceedTime = $maxWaitExceedTime + $WT"
+  fi
+
+  logger $LOG_FILE $LOG_DESC "Info: Stopping Service $MSG"
+  mxaVerb "Running Command : $CMD"
+  timeout $maxWaitExceedTime $CMD >/dev/null 2>&1
+  TRC=$?
+
+  if [ $TRC -eq 124 ]; then
+    logger $LOG_FILE $LOG_DESC "Error: Service '$MSG' exceeded max wait time. Assuming Failure"
+  elif [ $TRC -eq 0 ]; then
+    if [ "$WT" != "" ]; then
+      logger $LOG_FILE $LOG_DESC "Info: Waiting $WT Sec for $MSG service to stop"
+      sleep $WT
+    else
+      logger $LOG_FILE $LOG_DESC "Info: Stop completed for $MSG"
+    fi
+  else
+    TRC=1
+    logger $LOG_FILE $LOG_DESC "Error: $MSG Stop Failed"
+  fi
+
+  if [ $TRC -ne 0 ]; then
+    setRc $TRC
+  fi
+  return $TRC
+}
+
+function stopMxServiceNRC {
+  typeset CMD="$1"
+  typeset MSG="$2"
+  typeset WT="$3"
+
+  typeset TRC=0
+  typeset maxNRCWaitExceedTime=90
+
+  if [ "$WT" != "" ]; then
+    let "maxNRCWaitExceedTime = $maxNRCWaitExceedTime + $WT"
+  fi
+
+  logger $LOG_FILE $LOG_DESC "Info: Stopping Service $MSG"
+  mxaVerb "Running Command : $CMD"
+  timeout $maxNRCWaitExceedTime $CMD >/dev/null 2>&1
+  TRC=$?
+
+  if [ $TRC -eq 124 ]; then
+    logger $LOG_FILE $LOG_DESC "Warn: Service '$MSG' exceeded max wait time. Ignoring.."
+  else
+    if [ "$WT" != "" ]; then
+      logger $LOG_FILE $LOG_DESC "Info: Waiting $WT Sec for $MSG service to stop"
+      sleep $WT
+    else
+      logger $LOG_FILE $LOG_DESC "Info: Stop completed for $MSG"
+    fi
+  fi
+  return $TRC
+}
+
+function _mxf_cleanStop {
+  typeset LV_ACTION=$1
+  typeset preWaitTime="$2"
+
+  if [ "$LV_ACTION" == "stop" ]; then
+    cd $LMX_DIR
+    stopMxLauncher "$lmx -killall" "killall"
+    logger $LOG_FILE $LOG_DESC "Info: Killing mx, java, fs, murexnet process if any"
+    if [ "$preWaitTime" != "" ]; then
+      sleep $preWaitTime
+    fi
+    /sbin/fuser -k mx mxjboot.jar fs murexnet >> $LOG_FILE 2>&1
+    roll_mx_logs "stop"
+  fi
+  return 0
+}
+
+function validateServices {
+  typeset TYP=$1
+  typeset TRC=0
+
+  RUNNING_SER=`./launchmxj.app -s 2>/dev/null | grep infos | wc -l`
+  if [ "$TYP" -eq "1" ]; then
+    if [ $RUNNING_SER -gt 0 ]; then
+      logger $LOG_FILE $LOG_DESC "Error: $RUNNING_SER Services Running, while expecting none. Assuming Failure. Please investigate"
+      TRC=1
+    else
+      logger $LOG_FILE $LOG_DESC "Info: No Services Running. All services terminated"
+    fi
+  else
+    if [ $RUNNING_SER -gt 3 ]; then
+      logger $LOG_FILE $LOG_DESC "Info: $RUNNING_SER Services Started"
+    elif [ $RUNNING_SER -gt 0 ]; then
+      logger $LOG_FILE $LOG_DESC "Warn: Only $RUNNING_SER Services Running. Assuming Failure. Please investigate"
+    else
+      logger $LOG_FILE $LOG_DESC "Error: No Services Running. Assuming Failure"
+      TRC=1
+    fi
+  fi
+  return $TRC
+}
+
+function _mxf_fs {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -fs -sync `setGcLogging fs`" "fs"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -fs -k" "fs"
+      # If there's no more *.pid file left that means this is a full restart, hence cleanup zk registry
+      if [ -d "$LMX_DIR/logs" ] && [ `ls -ltr $LMX_DIR/logs/*.pid 2>/dev/null | wc -l` -eq 0 ]; then
+        #For .v41 upgrade zookeeper log and snapshot clean-up for full restarts
+        logger $LOG_FILE $LOG_DESC "Info: Removing log and snapshot files under $LMX_DIR/zookeeper/data/standalone..."
+        find $LMX_DIR/zookeeper/data/standalone -type f -name 'log.*' -exec rm -f {} \;
+        find $LMX_DIR/zookeeper/data/standalone -type f -name 'snapshot.*' -exec rm -f {} \;
+      else
+        logger $LOG_FILE $LOG_DESC "Info: pid files found, skipping zookeeper cleanup"
+      fi
+    fi
+    addStatusKey "fs" "fileserver.*"
+  fi
+}
+
+function _mxf_xmls {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      if [ -n "$(echo $LOCAL_HOST_UPPER | egrep 'AU[DQ]|QMOA')" ] && [ "$MAS_SWITCH" == 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Info: Dev or QA Environment detected and no -m flag. Skipping kill-switch process."
+      else
+        typeset current_day=`date +%w`
+        if [[ "$current_day" != "0" ]] && [[ "$current_day" != "6" ]]; then
+          logger $LOG_FILE $LOG_DESC "Warn: Today is not Saturday or Sunday. Enabling MAS Switch"
+          $BIN_DIR/toggle_mas_switch.ksh -A enable -l $LOG_FILE
+          if [ $? -ne 0 ]; then
+            RC=1
+          fi
+        else
+          logger $LOG_FILE $LOG_DESC "Info: Scheduled weekend Restart"
+        fi
+      fi
+      startMxLauncher "$lmx -xmlsnohub -jopt:-Xmx6G -XX:+HeapDumpOnOutOfMemoryError -sync" "xmls"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -xmlsnohub -k" "xmls"
+    fi
+    addStatusKey "xmls" "xmlservernohub.site1"
+  fi
+}
+
+function _mxf_tlshub1 {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    #typeset l_keystore_file="${MPE_SECURE_DIR}/keystore/${MXE_HOST_FS}_keystore.jks"
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      # . $SMP_APP
+      # typeset l_key_pass=`${MPE_BIN_DIR}/mx_crypt -d $E_MPE_SERVER_KEYSTORE_PASS`
+      startMxLauncher "$lmx -hub /MXJ_HUB_NAME:hubNameTLS -jopt:-Xmx6G -XX:+HeapDumpOnOutOfMemoryError `setGcLogging tlshub1`" "TLS hub1"
+      # -j:-Djavax.net.ssl.keyStore=$l_keystore_file -j:-Djavax.net.ssl.keyStorePassword=$l_key_pass -sync `setGcLogging TLS_HUB` "TLS hub"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -hub /MXJ_HUB_NAME:hubNameTLS -k" "TLS hub1"
+    fi
+    addStatusKey "tlshub" "hubhome.hubNameTLS.site1"
+  fi
+}
+
+function _mxf_tlshub2 {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    #typeset l_keystore_file="${MPE_SECURE_DIR}/keystore/${MXE_HOST_FS}_keystore.jks"
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      # . $SMP_APP
+      # typeset l_key_pass=`${MPE_BIN_DIR}/mx_crypt -d $E_MPE_SERVER_KEYSTORE_PASS`
+      startMxLauncher "$lmx -hub /MXJ_HUB_NAME:hubNameTLS2 -jopt:-Xmx6G -XX:+HeapDumpOnOutOfMemoryError `setGcLogging tlshub2`" "TLS hub2"
+      # -j:-Djavax.net.ssl.keyStore=$l_keystore_file -j:-Djavax.net.ssl.keyStorePassword=$l_key_pass -sync `setGcLogging TLS_HUB` "TLS hub"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -hub /MXJ_HUB_NAME:hubNameTLS2 -k" "TLS hub2"
+    fi
+    addStatusKey "tlshub" "hubhome.hubNameTLS2.site1"
+  fi
+}
+
+function _mxf_mxnet {
+  echo "Warning: ****!!! mxnet is deprecated and will not be started. Please remove any reference/call to this service. !!!****"
+  # mxnet is deprecated from v41, but we want to keep this function in case
+  # there is another external script that is still invoking this param
+}
+
+function _mxf_launcherall {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l -sync -jopt:-Xmx512M `setGcLogging launcherall`" "launcherall"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l -k" "launcherall"
+    fi
+    addStatusKey "launcherall" "launcher.site1.public.mxres.common.launcherall.mxres"
+  fi
+}
+
+function _mxf_loginimpl {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      . $SMP_APP
+      typeset ldap_key_pass=`${MPE_BIN_DIR}/mx_crypt -d $E_MPE_LDAP_TRUSTSTORE_PASS`
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxloginimpl.mxres -sync -jopt:-Djavax.net.ssl.trustStore=${MPE_SECURE_DIR}/truststore/LDAP_TrustStore.jks -jopt:-Djavax.net.ssl.trustStorePassword=$ldap_key_pass -jopt:-Xmx1024M `setGcLogging loginimpl`" "loginimpl"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxloginimpl.mxres -k" "loginimpl"
+    fi
+    addStatusKey "loginimpl" "launcher.site1.public.mxres.common.launchermxloginimpl.mxres"
+  fi
+}
+
+function _mxf_dispatcher {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxdispatcher.mxres -sync -jopt:-Xms64M -jopt:-Xmx1024M `setGcLogging dispatcher`" "dispatcher"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxdispatcher.mxres -k" "dispatcher"
+    fi
+    addStatusKey "dispatcher" "launcher.site1.public.mxres.common.launchermxdispatcher.mxres"
+  fi
+}
+
+function _mxf_pslb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launcherprocessingscripts.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_PROCESSING_SCRIPTS_${LB_CODE} -sync `setGcLogging processingscripts_${LB_CODE}`" "processingscripts_${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launcherprocessingscripts.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_PROCESSING_SCRIPTS_${LB_CODE} -k" "processingscripts_${LB_CODE}"
+    fi
+    addStatusKey "processingscripts_${LB_CODE}" "launcher.site1.public.mxres.common.launcherprocessingscripts.mxres.LAUNCHER_PROCESSING_SCRIPTS_${LB_CODE}"
+  fi
+}
+
+function _mxf_mxsessionlb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxsession.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_MXSESSION_${LB_CODE} -sync `setGcLogging mxsessions`" "mxsessions_${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxsession.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_MXSESSION_${LB_CODE} -k" "mxsessions_${LB_CODE}"
+    fi
+    addStatusKey "mxsessionsB1" "launcher.site1.public.mxres.common.launchermxsession.mxres.LAUNCHER_MXSESSION_${LB_CODE}"
+  fi
+}
+
+function _mxf_mxlock {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxlock -sync ${HEAP_1024} `setGcLogging mxlock`" "mxlock"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxlock -k" "mxlock"
+    fi
+    addStatusKey "mxlock" "launcher.site1.public.mxres.common.launchermxlock.mxres"
+  fi
+}
+
+function _mxf_mandatory {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mandatory -sync `setGcLogging mandatory`" "mandatory"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mandatory -k" "mandatory"
+    fi
+    addStatusKey "mandatory" "mandatory.site1.murex.mxres.common.launchermandatory.mxres"
+  fi
+}
+
+function _mxf_mxml_exchange {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxmlex -sync" "mxml"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      cd $LMX_DIR
+      stopMxLauncher "$lmx -mxmlex -k" "mxml_exchange"
+    fi
+    addStatusKey "mxml_exchange" "mxmlexchange.site1.public.mxres.common.launchermxmlexchangeall.mxres"
+    addStatusKey "mxml_spaces" "mxmlexchangespaces.site1.public.mxres.common.launchermxmlexchangespaces.mxres"
+    addStatusKey "mxml_secondary" "mxmlexchangesecondary.site1.public.mxres.common.launchermxmlexchangesecondary.mxres"
+    addStatusKey "mxml_worker" "mxmlworker.site1.public.mxres.common.launchermxmlworker.mxres"
+  fi
+}
+
+function _mxf_mxml_worker {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxmlworker -sync" "mxml_worker"
+      _mxf_mxml_start_task "start"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_mxml_start_task "stop"
+      cd $LMX_DIR
+      stopMxLauncher "$lmx -mxmlworker -k" "mxml_worker"
+    fi
+    addStatusKey "mxml_worker" "mxmlworker.site1.public.mxres.common.launchermxmlworker.mxres"
+  fi
+}
+
+function _mxf_mxml_tasks_engine {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "stop" ]; then
+      stopMxServiceNRC "$BIN_DIR/mx_killservice.ksh -n MXMLEXCHANGE.MXTASKXA -i LAUNCHER_MXMLEXCHANGETASKS_${LB_CODE}" "MXMLEXCHANGE.MXTASKXA"
+      stopMxServiceNRC "$BIN_DIR/mx_killservice.ksh -n DEALTODOCUMENT.ENGINE -i LAUNCHER_MXMLEXCHANGETASKS_${LB_CODE}" "DEALTODOCUMENT.ENGINE"
+    fi
+  fi
+}
+
+function _mxf_mxml_taskslb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxmlexchangetasks.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_MXMLEXCHANGETASKS_${LB_CODE} -sync `setGcLogging mxml_tasks_${LB_CODE}`" "mxml_tasks_${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_mxml_tasks_engine "stop"
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxmlexchangetasks.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_MXMLEXCHANGETASKS_${LB_CODE} -k" "mxml_tasks_${LB_CODE}"
+    fi
+    addStatusKey "mxml_tasks${LB_CODE}" "launcher.site1.public.mxres.common.launchermxmlexchangetasks.mxres.LAUNCHER_MXMLEXCHANGETASKS_${LB_CODE}"
+  fi
+}
+
+function _mxf_mxml_start_task {
+  typeset LV_ACTION=$1
+  if [ "$LV_ACTION" == "start" ]; then
+    cd $LMX_DIR/mxmlexchange/
+    SKIPFORCE=1
+    startMxLauncher "./xmlrequestscript_launchtasks.sh" "mxml_tasks start" 180
+  elif [ "$LV_ACTION" == "stop" ]; then
+    cd $LMX_DIR/mxmlexchange/
+    stopMxServiceNRC "./xmlrequestscript_stoptasks.sh" "mxml_tasks stop" 180
+  fi
+}
+
+function _mxf_agentlb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -aagent /MXJ_INSTALLATION_CODE:LAUNCHER_AMENDMENTAGENT_${LB_CODE}_1 -sync `setGcLogging aagent1`" "agent_${LB_CODE}_1"
+      startMxLauncher "$lmx -aagent /MXJ_INSTALLATION_CODE:LAUNCHER_AMENDMENTAGENT_${LB_CODE}_2 -sync `setGcLogging aagent2`" "agent_${LB_CODE}_2"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -aagent /MXJ_INSTALLATION_CODE:LAUNCHER_AMENDMENTAGENT_${LB_CODE}_1 -k" "agent_${LB_CODE}_1"
+      stopMxLauncher "$lmx -aagent /MXJ_INSTALLATION_CODE:LAUNCHER_AMENDMENTAGENT_${LB_CODE}_2 -k" "agent_${LB_CODE}_2"
+    fi
+    addStatusKey "agent${LB_CODE}_1" "aagent.site1.public.mxres.common.launcheraagent.mxres.LAUNCHER_AMENDMENTAGENT_${LB_CODE}_1"
+    addStatusKey "agent${LB_CODE}_2" "aagent.site1.public.mxres.common.launcheraagent.mxres.LAUNCHER_AMENDMENTAGENT_${LB_CODE}_2"
+  fi
+}
+
+function _mxf_federation {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -federation -j:-Djava.rmi.server.hostname=$MXE_HOST_FS -sync" "federation (Port: $MXE_PORT_FEDERATION)"
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:public.mxres.federation.federation-ant-script.mxres /MXJ_ANT_TARGET:start -sync" "federation"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -federation -k" "federation"
+    fi
+    addStatusKey "federation" "federation.site1.public.mxres.common.launchermxfederation.mxres"
+  fi
+}
+
+function _mxf_statistics {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launcherstatistics.mxres -sync" "statistics"
+      _mxf_collateralPerDep "start"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launcherstatistics.mxres -k" "statistics"
+      _mxf_collateralPerDep "stop"
+    fi
+    addStatusKey "statistics" "*.public.mxres.common.launcherstatistics.mxres"
+  fi
+}
+
+function _mxf_alert {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -alert -sync" "alert"
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:public.mxres.federation.AlertEngineScript.mxres /MXJ_ANT_TARGET:startservice -sync" "alertengine"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -alert -k" "alert"
+    fi
+    addStatusKey "alert" "alert.site1.public.mxres.common.launcheralert.mxres"
+  fi
+}
+
+function _mxf_mxdistribution {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxdistribution.mxres -sync `setGcLogging distribution`" "mxdistribution"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxdistribution.mxres -k" "mxdistribution"
+    fi
+    addStatusKey "mxdistribution" "*.mxres.common.launchermxdistribution.mxres"
+  fi
+}
+
+function _mxf_mxsmcrisk {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxsmcrisk.mxres -sync" "mxsmcrisk"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxsmcrisk.mxres -k" "mxsmcrisk"
+    fi
+    addStatusKey "mxsmcrisk" "*.public.mxres.common.launchermxsmcrisk.mxres"
+  fi
+}
+
+function _mxf_mxprocessing {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxprocessing.mxres -sync" "mxprocessing"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxprocessing.mxres -k" "mxprocessing"
+    fi
+    addStatusKey "mxprocessing" "*.public.mxres.common.launchermxprocessing.mxres"
+  fi
+}
+
+function _mxf_mxrepository_engine {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "stop" ]; then
+      stopMxServiceNRC "$BIN_DIR/mx_killservice.ksh -n MXTRADEREPOSITORY.VIT -i LAUNCHER_MXREPOSITORY_${LB_CODE}" "MXTRADEREPOSITORY.VIT"
+      stopMxServiceNRC "$BIN_DIR/mx_killservice.ksh -n MXTRADEREPOSITORY.CLS -i LAUNCHER_MXREPOSITORY_${LB_CODE}" "MXTRADEREPOSITORY.CLS"
+      stopMxServiceNRC "$BIN_DIR/mx_killservice.ksh -n MXTRADEREPOSITORY.WF -i LAUNCHER_MXREPOSITORY_${LB_CODE}" "MXTRADEREPOSITORY.WF"
+      stopMxServiceNRC "$BIN_DIR/mx_killservice.ksh -n MXTRADEREPOSITORY.ENGINE -i LAUNCHER_MXREPOSITORY_${LB_CODE}" "MXTRADEREPOSITORY.ENGINE"
+    fi
+  fi
+}
+
+function _mxf_mxrepositorylb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxrepository /MXJ_INSTALLATION_CODE:LAUNCHER_MXREPOSITORY_${LB_CODE} -sync `setGcLogging repository`" "trade repository ${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      # _mxf_mxrepository_engine "stop"
+      stopMxLauncher "$lmx -mxrepository /MXJ_INSTALLATION_CODE:LAUNCHER_MXREPOSITORY_${LB_CODE} -k" "trade repository ${LB_CODE}"
+    fi
+    addStatusKey "mxrepository${LB_CODE}" "mxrepository.site1.public.mxres.common.launchermxrepository.mxres.LAUNCHER_MXREPOSITORY_${LB_CODE}"
+  fi
+}
+
+function _mxf_warehouse {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -warehouse -sync `setGcLogging warehouse`" "warehouse"
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:murex.mxres.mxwarehouse.tasks.mxres /MXJ_ANT_TARGET:startAllEnginesAsync -sync `setGcLogging warehouse_scriptant`" "warehouse_scriptant"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -warehouse -k" "warehouse"
+    fi
+    addStatusKey "warehouse" "warehouse.site1.public.mxres.common.launcherwarehouse.mxres"
+  fi
+}
+
+function _mxf_bos {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -bos -sync `setGcLogging bos`" "bos"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -bos -k" "bos"
+    fi
+    addStatusKey "bos" "bos.site1.public.mxres.common.launcherbos.mxres"
+  fi
+}
+
+function _mxf_amber {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -agent /MXJ_INSTALLATION_CODE:${MXE_HOST_CORE} /MXJ_HOSTNAME:${MXE_HOST_CORE} -sync `setGcLogging amber`" "amber"
+      $LMX_DIR/cmAdmin/startService.sh load-balancer
+      $LMX_DIR/cmAdmin/startService.sh messaging
+      $LMX_DIR/cmAdmin/startService.sh authz
+      $LMX_DIR/cmAdmin/startService.sh authn
+      $LMX_DIR/cmAdmin/startService.sh service-discovery
+      $LMX_DIR/cmAdmin/startService.sh static-resources
+      $LMX_DIR/cmAdmin/startService.sh collateral
+      $LMX_DIR/cmAdmin/startService.sh rest-log-collector
+      $LMX_DIR/cmAdmin/startService.sh positions
+      $LMX_DIR/cmAdmin/startService.sh reference-data
+      $LMX_DIR/cmAdmin/startService.sh reference-data-app
+      $LMX_DIR/cmAdmin/startService.sh atrium
+      $LMX_DIR/cmAdmin/startService.sh web-client
+      $LMX_DIR/cmAdmin/wait.sh
+      $LMX_DIR/cmAdmin/listServices.sh
+    elif [ "$LV_ACTION" == "stop" ]; then
+      logger $LOG_FILE $LOG_DESC "Info: stopping amber descriptor services"
+      $LMX_DIR/cmAdmin/stopAllServices.sh > $LMX_DIR/cmAdmin/stopAllServices.log 2>&1
+      typeset cmAdminStatus=$?
+      if [ $cmAdminStatus -ne 0 -o "`grep -cw 'failed to stop' $LMX_DIR/cmAdmin/stopAllServices.log`" != 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Warn: Failed to kill amber descriptor service(s)"
+        for descriptor in echo load-balancer service-discovery static-resources messaging authz authn collateral rest-log-collector positions reference-data reference-data-app atrium web-client
+        do
+          typeset SERVICE_PATH=$LMX_DIR/components/$descriptor
+          PID_LIST=`ps -eof |grep -w $SERVICE_PATH|grep -v grep|awk '{print $2}'|tr '\n' ' '`
+          if [ -z "$PID_LIST" ]; then
+            logger $LOG_FILE $LOG_DESC "Info: Force killing amber $descriptor processes"
+            logger $LOG_FILE $LOG_DESC "Info: Found PIDs $PID_LIST for $descriptor on $LOCAL_HOST, killing them now"
+            kill -15 $PID_LIST
+            logger $LOG_FILE $LOG_DESC "Info: Removing pid files under $descriptor"
+            find $SERVICE_PATH -type f -name '*.pid' -exec rm -f {} \; 2>/dev/null
+          else
+            logger $LOG_FILE $LOG_DESC "Info: No PIDs found for $descriptor service on $LOCAL_HOST, no action taken"
+          fi
+        done
+      else
+        logger $LOG_FILE $LOG_DESC "Info: amber descriptor services stopped gracefully"
+      fi
+      sleep 30
+      stopMxLauncher "$lmx -agent /MXJ_INSTALLATION_CODE:${MXE_HOST_CORE} -k" "amber"
+    fi
+    addStatusKey "amber" "agent.${MXE_HOST_CORE}"
+  fi
+}
+
+function _mxf_dms {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -dms -sync `setGcLogging dms_secondary dms`" "dms"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -dms -k" "dms"
+    fi
+    addStatusKey "dms" "*.public.mxres.common.launcherdms.mxres"
+  fi
+}
+
+function _mxf_dms_engineslb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -dms-engines /MXJ_INSTALLATION_CODE:LAUNCHER_DMS_ENGINE_${LB_CODE} -sync" "dms-engines ${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -dms-engines /MXJ_INSTALLATION_CODE:LAUNCHER_DMS_ENGINE_${LB_CODE} -k" "dms-engines ${LB_CODE}"
+    fi
+    addStatusKey "dms-engines${LB_CODE}" "dms-engines.site1.public.mxres.common.launcherdmsengine.mxres.LAUNCHER_DMS_ENGINE_${LB_CODE}"
+  fi
+}
+
+function _mxf_mxhibernate {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxhibernate -sync `setGcLogging hibernate`" "mxhibernate"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mxhibernate -k" "mxhibernate"
+    fi
+    addStatusKey "mxhibernate" "mxhibernate.site1.public.mxres.common.launchermxhibernate.mxres"
+  fi
+}
+
+function _mxf_mxireporting {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launcherireporting.mxres -sync `setGcLogging mxireporting`" "mxi reporting"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launcherireporting.mxres -k" "mxi reporting"
+    fi
+    addStatusKey "mxi reporting" "launcher.site1.public.mxres.common.launcherireporting.mxres"
+  fi
+}
+
+function _mxf_mdcs {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxcache.mxres ${MDCS_JVM_ARGS} -sync `setGcLogging mdcs`" "mdcs"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxcache.mxres -k" "mdcs"
+    fi
+    addStatusKey "mdcs" "*.public.mxres.common.launchermxcache.mxres"
+  fi
+}
+
+function _mxf_mdrs {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mdrs -sync `setGcLogging mdrs`" "mdrs"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mdrs -k" "mdrs"
+    fi
+    addStatusKey "mdrs" "mdrs.site1.public.mxres.common.launchermxmarketdatarepository.mxres"
+  fi
+}
+
+function _mxf_acmx {
+  typeset LV_ACTION=$1
+  if [ -z $2 ]; then
+    typeset ACMX_FLAG=0
+  else
+    typeset ACMX_FLAG=$2
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $ANZ_DIR/acmx/live
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      ./run_acmx.sh $LV_ACTION
+      acmx_rc=$?
+      if [ "$acmx_rc" -ne 0 ] && [ "$ACMX_FLAG" = 1 ]; then
+        setRc 0
+      fi
+      if [ "$acmx_rc" -eq 0 ] && [ "$ACMX_FLAG" = 0 ]; then
+        setRc 0
+      fi
+      if [ "$acmx_rc" -ne 0 ] && [ "$ACMX_FLAG" = 0 ]; then
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are not running acmx on Core."
+    setRc 1
+  fi
+}
+
+function _mxf_activityfeederlb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -feeder /MXJ_INSTALLATION_CODE:LAUNCHER_ACTIVITIES_${LB_CODE} -sync" "activity feeder ${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -feeder /MXJ_INSTALLATION_CODE:LAUNCHER_ACTIVITIES_${LB_CODE} -k" "activity feeder ${LB_CODE}"
+    fi
+    addStatusKey "activity_feeder_${LB_CODE}" "feeder.site1.public.mxres.common.launchermxactivityfeeders.mxres.LAUNCHER_ACTIVITIES_${LB_CODE}"
+  fi
+}
+
+function _mxf_objectrepositorylb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxsmcobjectrepository.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_SMCOBJECTREPOSITORY_${LB_CODE} -sync -jopt:-Xmx25G `setGcLogging objectrepository`" "object repository ${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxsmcobjectrepository.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_SMCOBJECTREPOSITORY_${LB_CODE} -k" "object repository ${LB_CODE}"
+    fi
+    addStatusKey "smc_${LB_CODE}" "launcher.site1.public.mxres.common.launchermxsmcobjectrepository.mxres.LAUNCHER_SMCOBJECTREPOSITORY_${LB_CODE}"
+  fi
+}
+
+function _mxf_daplb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxdatapublisher /MXJ_INSTALLATION_CODE:LAUNCHER_MXDATAPUBLISHER_${LB_CODE} -sync" "dap ${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mxdatapublisher /MXJ_INSTALLATION_CODE:LAUNCHER_MXDATAPUBLISHER_${LB_CODE} -k" "dap ${LB_CODE}"
+    fi
+    addStatusKey "dap${LB_CODE}" "mxdatapublisher.site1.public.mxres.common.launchermxdatapublisher.mxres.LAUNCHER_MXDATAPUBLISHER_${LB_CODE}"
+  fi
+}
+
+function _mxf_printsrv {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -printsrv -sync `setGcLogging printsrv`" "printsrv"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -printsrv -k" "printsrv"
+    fi
+    addStatusKey "printsrv" "printsrv.site1.public.mxres.common.launcherprintsrv.mxres"
+  fi
+}
+
+function _mxf_dms_collateralPerDep {
+  typeset LV_ACTION=$1
+  # if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+  #   cd $LMX_DIR
+  #   if [ "$LV_ACTION" == "start" ]; then
+  #     $LMX_DIR/collateralPerspectiveDeploymentService.sh -d
+  #     $LMX_DIR/cmAdmin/listServices.sh
+  #     if [ $? -ne 0 ]; then
+  #       setRc 1
+  #     fi
+  #   fi
+  # fi
+}
+
+function _mxf_collateralPerDep {
+  typeset LV_ACTION=$1
+  if [ "$LV_ACTION" == "start" ]; then
+    cd $LMX_DIR
+    SKIPFORCE=1
+    startMxLauncher "$LMX_DIR/collateralPerspectiveDeploymentService.sh -d" "collateralPerspective" 1 3600
+  elif [ "$LV_ACTION" == "stop" ]; then
+    cd $LMX_DIR
+    stopMxServiceNRC "$LMX_DIR/collateralPerspectiveDeploymentService.sh -u" "collateralPerspective stop" 300
+  fi
+}
+
+function _mxf_dsd {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -dsd -sync `setGcLogging dsd`" "dsd"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -dsd -k" "dsd"
+    fi
+    addStatusKey "dsd" "dsd.site1.public.mxres.common.launcher-rdbms.mxres"
+  fi
+}
+
+function _mxf_ospinit {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      SKIPFORCE=1
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:murex.mxres.mxospserver.default-ant-script.mxres /MXJ_ANT_TARGET:startOsp" "ospinit" 1 3600
+    fi
+  fi
+}
+
+function _mxf_bosinit {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      SKIPFORCE=1
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:public.mxres.bos.script.BOSScript.mxres /MXJ_ANT_TARGET:startservice -sync" "bosinit" 1 3600
+    fi
+  fi
+}
+
+function _mxf_osp {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxosp -sync `setGcLogging OSP`" "osp"
+      _mxf_ospinit "start"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mxosp -k" "osp"
+    fi
+    addStatusKey "osp" "mxosp.site1.public.mxres.common.launchermxosp.mxres"
+  fi
+}
+
+function _mxf_vitlb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      logger $LOG_FILE $LOG_DESC "Info: Starting State-less Service VIT"
+      startMxLauncher "$lmx -vit -jopt:-Dcom.ibm.mq.cfg.useIBMCipherMappings=false -jopt:-Djavax.net.ssl.keyStore=${MPE_SECURE_DIR}/keystore/MxmlKeyStore.jks -jopt:-Djavax.net.ssl.keyStorePassword=password -jopt:-Djavax.net.ssl.trustStore=${MPE_SECURE_DIR}/truststore/MxmlTrustStore.jks -jopt:-Djavax.net.ssl.trustStorePassword=password -jopt:-Dcom.ibm.mq.cfg.preferTLS=true `setGcLogging vit`" "mxvit"
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:public.mxres.mxintegrationtools.vit.vit-ant-script.mxres /MXJ_ANT_TARGET:start" "mxvit scriptant"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -vit -jopt:-Dcom.ibm.mq.cfg.useIBMCipherMappings=false -jopt:-Djavax.net.ssl.keyStore=${MPE_SECURE_DIR}/keystore/MxmlKeyStore.jks -jopt:-Djavax.net.ssl.keyStorePassword=password -jopt:-Djavax.net.ssl.trustStore=${MPE_SECURE_DIR}/truststore/MxmlTrustStore.jks -jopt:-Djavax.net.ssl.trustStorePassword=password -jopt:-Dcom.ibm.mq.cfg.preferTLS=true -k" "mxvit"
+      stopMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:public.mxres.mxintegrationtools.vit.vit-ant-script.mxres /MXJ_ANT_TARGET:stop" "mxvit scriptant"
+    fi
+    addStatusKey "VIT" "*.public.mxres.common.launchermxvit.mxres"
+  fi
+}
+
+function _mxf_finparserlb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxfinparser.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_FINPARSER_${LB_CODE} -sync" "finparser${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxfinparser.mxres /MXJ_INSTALLATION_CODE:LAUNCHER_FINPARSER_${LB_CODE} -k" "finparser${LB_CODE}"
+    fi
+    addStatusKey "finparser${LB_CODE}" "launcher.site1.public.mxres.common.launchermxfinparser.mxres.LAUNCHER_FINPARSER_${LB_CODE}"
+  fi
+}
+
+function _mxf_dealscannerlb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mxdealscanner /MXJ_INSTALLATION_CODE:LAUNCHER_DEALSCANNER_${LB_CODE} -sync" "dealscanner${LB_CODE}"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mxdealscanner /MXJ_INSTALLATION_CODE:LAUNCHER_DEALSCANNER_${LB_CODE} -k" "dealscanner${LB_CODE}"
+    fi
+    addStatusKey "dealscanner${LB_CODE}" "*.public.mxres.common.launchermxdealscanner.mxres.LAUNCHER_DEALSCANNER_${LB_CODE}"
+  fi
+}
+
+function _mxf_mxorchestrator {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxorchestratedprocess.mxres -sync" "orchestrator process"
+      startMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxorchestrator.mxres -sync" "orchestrator"
+      $LMX_DIR/startOrchestrator.sh "Orchestrator Service Start"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      typeset l_orac=`./launchmxj.app -s 2>/dev/null | grep launchermxorchestratedprocess.mxres | wc -l`
+      typeset l_orac1=`./launchmxj.app -s 2>/dev/null | grep launchermxorchestrator.mxres | wc -l`
+      if [ "$l_orac" -eq 1 ] || [ "$l_orac1" -eq 1 ]; then
+        stopMxLauncher "$LMX_DIR/stopOrchestrator.sh" "Orchestrator Service Stop"
+        stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:launchermxorchestratedprocess.mxres -k" "orchestrator process"
+        stopMxLauncher "$lmx -l /MXJ_CONFIG_FILE:public.mxres.common.launchermxorchestrator.mxres -k" "orchestrator"
+      else
+        logger $LOG_FILE $LOG_DESC "Msg: No Orchestrator service running"
+      fi
+    fi
+    addStatusKey "orchestrator_process" "launcher.site1.public.mxres.common.launchermxorchestratedprocess.mxres"
+    addStatusKey "orchestrator" "launcher.site1.public.mxres.common.launchermxorchestrator.mxres"
+  fi
+}
+
+function disable_session_check {
+  typeset LV_ACTION=$1
+  cd $LMX_DIR
+  if [ "$MXE_TYPE" != "prod" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      SKIPFORCE=1
+      startMxLauncher "$lmx -scriptant /MXJ_ANT_BUILD_FILE:public.mxres.script.middleware.sessioncheck.mxres /MXJ_ANT_TARGET:disable -sync" "disabling session check"
+    fi
+  fi
+}
+
+function roll_mx_logs {
+  typeset LV_ACTION=$1
+  if [ "$MXE_TYPE" == "prod" ]; then
+    if [ "$LV_ACTION" == "stop" ]; then
+      logger $LOG_FILE $LOG_DESC "Info: Rolling Large Murex Log files."
+      $BIN_DIR/roll_mx_logs.ksh -f -S 2000 >/dev/null 2>&1
+      if [ $? -eq 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Info: Log Files Rolled Successfully"
+      else
+        logger $LOG_FILE $LOG_DESC "Warn: Log File Roll Failed. Continue Stopping."
+      fi
+    fi
+    cd $LMX_DIR
+    rm -f mbx20*.err
+    rm -f mbx20*.nod
+    rm -f mbx20*.ierr
+  fi
+}
+
+function _mxf_mlc {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mlc -sync `setGcLogging mlc`" "mlc"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mlc -k" "mlc"
+    fi
+    addStatusKey "mlc" "*.public.mxres.common.launchermxmlc.mxres"
+  fi
+}
+
+function _mxf_mlcassign {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -assign -sync `setGcLogging mlcassign`" "mlcassign"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -assign -k" "mlcassign"
+    fi
+    addStatusKey "mlcassign" "assign.site1.public.mxres.mxmlc.collateral.assign.launcher.launcher.mxres"
+  fi
+}
+
+function _mxf_lrb {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -lrb -sync `setGcLogging lrb`" "lrb"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -lrb -k" "lrb"
+    fi
+    addStatusKey "lrb" "lrb.site1.public.mxres.common.launchermxlrb.mxres"
+  fi
+}
+
+function _mxf_collateral {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -collateral -sync `setGcLogging collateral`" "collateral"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -collateral -k" "collateral"
+    fi
+    addStatusKey "collateral" "collateral.site1.public.mxres.common.launchermxcollateral.mxres"
+  fi
+}
+
+function _mxf_sessionmgmt {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -sessionmgmt -sync `setGcLogging sessionmgmt`" "sessionmgmt"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -sessionmgmt -k" "sessionmgmt"
+    fi
+    addStatusKey "sessionmgmt" "sessionmgmt.site1.public.mxres.mxmlc.session.launcher.launcher.mxres"
+  fi
+}
+
+function _mxf_inventory {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -inventory -sync `setGcLogging inventory`" "inventory"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -inventory -k" "inventory"
+    fi
+    addStatusKey "inventory" "inventory.site1.public.mxres.common.launcherinventory.mxres"
+  fi
+}
+
+function _mxf_mlclts {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    cd $LMX_DIR
+    if [ "$LV_ACTION" == "start" ]; then
+      startMxLauncher "$lmx -mlclts -sync `setGcLogging mlclts`" "mlclts"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      stopMxLauncher "$lmx -mlclts -k" "mlclts"
+    fi
+    addStatusKey "mlclts" "*.public.mxres.common.launchermxmlts.mxres"
+  fi
+}
+
+function _mxf_jpmtrslb {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping jpmtrslb status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s jpmtrs -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_clearstreamlb {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping clearstreamlb status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s clearstream -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_euroclearlb {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping euroclearlb status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s euroclear -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_bnylb {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping bnylb status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s bny -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_echoMX3TradeSKYInsFX {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping echoMX3TradeSKYInsFX status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s echoMX3TradeSKYInsFX -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_echoMX3TradeSKYInsRT {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping echoMX3TradeSKYInsRT status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s echoMX3TradeSKYInsRT -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_echoMX3TradeSKYInsGlobal {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping echoMX3TradeSKYInsGlobal status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s echoMX3TradeSKYInsGlobal -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _mxf_echoMX3TradeEM {
+  typeset LV_ACTION=$1
+  if [ "$2" == 1 ]; then
+    logger $LOG_FILE $LOG_DESC "Info: skipping echoMX3TradeEM status check post stop action."
+    setRc 0
+    return
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "stop" ] || [ "$LV_ACTION" == "status" ]; then
+      $BIN_DIR/mxa_connectivity.ksh -a $LV_ACTION -s echoMX3TradeEM -l $LOG_FILE $BL_VALIDATE
+      if [ $? -eq 0 ]; then
+        setRc 0
+      else
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: HOST_TYPE is '$HOST_TYPE', this service can only run on SINGLE or BL"
+    setRc 1
+  fi
+}
+
+function _anzf_stp_bond_loader {
+  typeset l_action=$1
+  typeset bond_loader_home="$ANZ_DIR/Bloomberg"
+  typeset bond_loader_ctrl='Scripts/stp_bond_ctrl_MPE.ksh'
+  typeset bond_loader_script='stp_bond_loader_MPE.ksh'
+
+  # before anything else, get the actual status
+  typeset bond_loader_running='no'
+  typeset bond_loader_pid
+  for bond_loader_pid in `pgrep -f $bond_loader_script`; do
+    if pwdx $bond_loader_pid 2>/dev/null | grep -q "$MXE_HOME_DIR"; then
+      bond_loader_running='yes'
+      break
+    fi
+  done
+
+  if [ $l_action = 'status' ]; then
+    if [ $bond_loader_running = 'yes' ]; then
+      logger $LOG_FILE $LOG_DESC "Info: Service 'stp_bond_loader' for $MXE_NAME Running on server $LOCAL_HOST with PID: $bond_loader_pid"
+      setRc 0
+    else
+      logger $LOG_FILE $LOG_DESC "Error: Service 'stp_bond_loader' for $MXE_NAME Not Running on $LOCAL_HOST"
+      setRc 1
+    fi
+    return $RC
+  fi
+
+  if [ "$HOST_TYPE" != 'SINGLE' -a "$HOST_TYPE" != 'CORE' ]; then
+    logger $LOG_FILE $LOG_DESC "Error: Cannot run on non-Core server."
+    setRc 1
+    return 1
+  fi
+
+  if [ ! -x $bond_loader_home/$bond_loader_ctrl ]; then
+    logger $LOG_FILE $LOG_DESC "Error: $bond_loader_home/$bond_loader_ctrl not found or not accessible."
+    setRc 1
+    return 1
+  fi
+
+  # don't do anything if asked to start but already running
+  if [ $l_action = 'start' -a $bond_loader_running = 'yes' ]; then
+    logger $LOG_FILE $LOG_DESC "Info: 'start' skipped, already running with PID: $bond_loader_pid"
+    setRc 0
+    return 0
+  fi
+
+  # ditto for stop
+  if [ $l_action = 'stop' -a $bond_loader_running = 'no' ]; then
+    logger $LOG_FILE $LOG_DESC "Info: 'stop' skipped, service not running"
+    setRc 0
+    return 0
+  fi
+
+  # otherwise, call the control script with the given action and assume success
+  $bond_loader_home/$bond_loader_ctrl $l_action
+  logger $LOG_FILE $LOG_DESC "Info: '$l_action' initiated, waiting 5 seconds"
+  sleep 5
+
+  # here, we'll check if the start/stop was successful or not
+  _anzf_stp_bond_loader status
+  typeset bond_loader_status=$?
+  test $l_action = 'start' && return $bond_loader_status
+
+  # for stop, flip the status
+  if [ $bond_loader_status -ne 0 ]; then
+    setRc 0
+    return 0
+  fi
+  setRc 1
+  return 1
+}
+
+# --------------- END of Launchers ----------------
+
+function mxWait {
+  typeset LV_ACTION=$1
+  sleep 1
+  logger $LOG_FILE $LOG_DESC "Info: Waiting for Services to $LV_ACTION"
+  wait
+  logger $LOG_FILE $LOG_DESC "Info: Wait Completed"
+  if [ -f $local_rc_temp_file ] && [ $RC -eq 0 ]; then
+    typeset k_f_rc=`cat $local_rc_temp_file`
+    if [ "$k_f_rc" != "" ] && [ "$k_f_rc" != "0" ]; then
+      RC=1
+    fi
+  fi
+}
+
+# --------------- Groups Starting ----------------
+
+function _mxf_BL {
+  typeset LV_ACTION=$1
+  if [ -z $2 ]; then
+    typeset FUNCTION_FLAG=0
+  else
+    typeset FUNCTION_FLAG=$2
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "BL" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_daplb "$LV_ACTION"&
+      _mxf_dms_engineslb "$LV_ACTION"&
+      _mxf_mxml_taskslb "$LV_ACTION"&
+      _mxf_mxrepositorylb "$LV_ACTION"&
+      _mxf_objectrepositorylb "$LV_ACTION"&
+      _mxf_activityfeederlb "$LV_ACTION"&
+      _mxf_pslb "$LV_ACTION"&
+      _mxf_agentlb "$LV_ACTION"&
+      _mxf_finparserlb "$LV_ACTION"&
+      _mxf_dealscannerlb "$LV_ACTION"&
+      _mxf_mxsessionlb "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+      _mxf_clearstreamlb "$LV_ACTION"
+      _mxf_euroclearlb "$LV_ACTION"
+      _mxf_bnylb "$LV_ACTION"
+      _mxf_jpmtrslb "$LV_ACTION"
+      _mxf_echoMX3TradeSKYInsFX "$LV_ACTION"
+      _mxf_echoMX3TradeSKYInsRT "$LV_ACTION"
+      _mxf_echoMX3TradeSKYInsGlobal "$LV_ACTION"
+      _mxf_echoMX3TradeEM "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_euroclearlb "$LV_ACTION"
+      _mxf_bnylb "$LV_ACTION"
+      _mxf_jpmtrslb "$LV_ACTION"
+      _mxf_clearstreamlb "$LV_ACTION"
+      _mxf_echoMX3TradeSKYInsFX "$LV_ACTION"
+      _mxf_echoMX3TradeSKYInsRT "$LV_ACTION"
+      _mxf_echoMX3TradeSKYInsGlobal "$LV_ACTION"
+      _mxf_echoMX3TradeEM "$LV_ACTION"
+      _mxf_dealscannerlb "$LV_ACTION"&
+      _mxf_finparserlb "$LV_ACTION"&
+      _mxf_pslb "$LV_ACTION"&
+      _mxf_activityfeederlb "$LV_ACTION"&
+      _mxf_mxml_taskslb "$LV_ACTION"&
+      _mxf_objectrepositorylb "$LV_ACTION"&
+      _mxf_agentlb "$LV_ACTION"&
+      _mxf_mxrepositorylb "$LV_ACTION"&
+      _mxf_mxrepository_engine "$LV_ACTION"&
+      _mxf_daplb "$LV_ACTION"&
+      _mxf_dms_engineslb "$LV_ACTION"&
+      _mxf_mxsessionlb "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+      if [ "$HOST_TYPE" != "SINGLE" ]; then
+        _mxf_cleanStop "stop" 15
+      fi
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_daplb "$LV_ACTION"
+      _mxf_dms_engineslb "$LV_ACTION"
+      _mxf_agentlb "$LV_ACTION"
+      _mxf_mxml_taskslb "$LV_ACTION"
+      _mxf_mxrepositorylb "$LV_ACTION"
+      _mxf_activityfeederlb "$LV_ACTION"
+      _mxf_objectrepositorylb "$LV_ACTION"
+      _mxf_pslb "$LV_ACTION"
+      _mxf_dealscannerlb "$LV_ACTION"
+      _mxf_finparserlb "$LV_ACTION"
+      _mxf_mxsessionlb "$LV_ACTION"
+      if [ "$FUNCTION_FLAG" == 0 ]; then
+        _mxf_clearstreamlb "$LV_ACTION"
+        _mxf_euroclearlb "$LV_ACTION"
+        _mxf_bnylb "$LV_ACTION"
+        _mxf_jpmtrslb "$LV_ACTION"
+        _mxf_echoMX3TradeSKYInsFX "$LV_ACTION"
+        _mxf_echoMX3TradeSKYInsRT "$LV_ACTION"
+        _mxf_echoMX3TradeSKYInsGlobal "$LV_ACTION"
+        _mxf_echoMX3TradeEM "$LV_ACTION"
+      else
+        logger $LOG_FILE $LOG_DESC "Info: skipping status check post stop operation for clearstream, euroclear, bny and jpmtrs"
+        setRc 0
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running bl_primary on Non Business Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_core_services {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_fs "$LV_ACTION"
+      _mxf_xmls "$LV_ACTION"
+      _mxf_bos "$LV_ACTION"&
+      _mxf_tlshub1 "$LV_ACTION"&
+      _mxf_tlshub2 "$LV_ACTION"&
+      _mxf_launcherall "$LV_ACTION"&
+      _mxf_dispatcher "$LV_ACTION"&
+      _mxf_loginimpl "$LV_ACTION"&
+      _mxf_mxlock "$LV_ACTION"&
+      _mxf_mandatory "$LV_ACTION"&
+      _mxf_warehouse "$LV_ACTION"&
+      _mxf_dms "$LV_ACTION"&
+      _mxf_mlc_services "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_dms "$LV_ACTION"&
+      _mxf_warehouse "$LV_ACTION"&
+      _mxf_mandatory "$LV_ACTION"&
+      _mxf_dispatcher "$LV_ACTION"&
+      _mxf_launcherall "$LV_ACTION"&
+      _mxf_loginimpl "$LV_ACTION"&
+      _mxf_mxlock "$LV_ACTION"&
+      _mxf_mlc_services "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+      _mxf_tlshub1 "$LV_ACTION"
+      _mxf_tlshub2 "$LV_ACTION"
+      _mxf_bos "$LV_ACTION"
+      _mxf_xmls "$LV_ACTION"
+      _mxf_fs "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_fs "$LV_ACTION"
+      _mxf_xmls "$LV_ACTION"
+      _mxf_tlshub1 "$LV_ACTION"
+      _mxf_tlshub2 "$LV_ACTION"
+      _mxf_launcherall "$LV_ACTION"
+      _mxf_dispatcher "$LV_ACTION"
+      _mxf_loginimpl "$LV_ACTION"
+      _mxf_mxlock "$LV_ACTION"
+      _mxf_mandatory "$LV_ACTION"
+      _mxf_warehouse "$LV_ACTION"
+      _mxf_dms "$LV_ACTION"
+      _mxf_bos "$LV_ACTION"
+      _mxf_mlc_services "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running core_services on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_secondary_services {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_mxml_exchange "$LV_ACTION"&
+      _mxf_mxhibernate "$LV_ACTION"&
+      _mxf_mxireporting "$LV_ACTION"&
+      _mxf_mdcs "$LV_ACTION"&
+      _mxf_dsd "$LV_ACTION"&
+      _mxf_amber "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+      disable_session_check "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_amber "$LV_ACTION"&
+      _mxf_dsd "$LV_ACTION"&
+      _mxf_mdcs "$LV_ACTION"&
+      _mxf_mxireporting "$LV_ACTION"&
+      _mxf_mxhibernate "$LV_ACTION"&
+      _mxf_mxml_exchange "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_mxml_exchange "$LV_ACTION"
+      _mxf_mxhibernate "$LV_ACTION"
+      _mxf_mxireporting "$LV_ACTION"
+      _mxf_mdcs "$LV_ACTION"
+      _mxf_dsd "$LV_ACTION"
+      _mxf_amber "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running secondary_services on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_install_services {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_core_services "$LV_ACTION"
+      _mxf_mxml_exchange "$LV_ACTION"
+      _mxf_mlc "$LV_ACTION"
+      _mxf_lrb "$LV_ACTION"
+      _mxf_collateral "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_mxml_exchange "$LV_ACTION"
+      _mxf_core_services "$LV_ACTION"
+      _mxf_collateral "$LV_ACTION"
+      _mxf_lrb "$LV_ACTION"
+      _mxf_mlc "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_core_services "$LV_ACTION"
+      _mxf_mxml_exchange "$LV_ACTION"
+      _mxf_mlc "$LV_ACTION"
+      _mxf_lrb "$LV_ACTION"
+      _mxf_collateral "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running install_services on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_monitoring {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      $BIN_DIR/monitoring.ksh -a $LV_ACTION -s monitoring -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    elif [ "$LV_ACTION" == "stop" ]; then
+      $BIN_DIR/monitoring.ksh -a $LV_ACTION -s monitoring -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running monitoring on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_cls {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      $BIN_DIR/cls.ksh -a $LV_ACTION -s cls -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    elif [ "$LV_ACTION" == "stop" ]; then
+      $BIN_DIR/cls.ksh -a $LV_ACTION -s cls -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running cls on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_cls_match {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      $BIN_DIR/cls.ksh -a $LV_ACTION -s cls_match -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    elif [ "$LV_ACTION" == "stop" ]; then
+      $BIN_DIR/cls.ksh -a $LV_ACTION -s cls_match -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running cls_match on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_cls_stl {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      $BIN_DIR/cls.ksh -a $LV_ACTION -s cls_stl -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    elif [ "$LV_ACTION" == "stop" ]; then
+      $BIN_DIR/cls.ksh -a $LV_ACTION -s cls_stl -l $LOG_FILE
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running cls_stl on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_core_primary {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "status" ]; then
+      _mxf_core_services "$LV_ACTION"
+      _mxf_secondary_services "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_secondary_services "$LV_ACTION"
+      _mxf_core_services "$LV_ACTION"
+      _mxf_cleanStop "stop"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running core_primary on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_core_secondary {
+  typeset LV_ACTION=$1
+  if [ -z $2 ]; then
+    typeset FUNCTION_FLAG=1
+  else
+    typeset FUNCTION_FLAG=$2
+  fi
+
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_mxml_task_osp "$LV_ACTION"
+      _mxf_cls "$LV_ACTION"&
+      _mxf_monitoring "$LV_ACTION"&
+      _mxf_federation "$LV_ACTION"&
+      _mxf_statistics "$LV_ACTION"&
+      _mxf_alert "$LV_ACTION"&
+      _mxf_mxdistribution "$LV_ACTION"&
+      _mxf_mxsmcrisk "$LV_ACTION"&
+      _mxf_mxprocessing "$LV_ACTION"&
+      _mxf_printsrv "$LV_ACTION"&
+      _mxf_mxorchestrator "$LV_ACTION"&
+      _mxf_mdrs "$LV_ACTION"&
+      _mxf_acmx "$LV_ACTION"&
+      _mxf_vitlb "$LV_ACTION"&
+      # _mxf_dms_collateralPerDep "$LV_ACTION"
+      _anzf_stp_bond_loader "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_mxorchestrator "$LV_ACTION"&
+      # _mxf_dms_collateralPerDep "$LV_ACTION"&
+      _mxf_monitoring "$LV_ACTION"&
+      _mxf_printsrv "$LV_ACTION"&
+      _mxf_statistics "$LV_ACTION"&
+      _mxf_mxprocessing "$LV_ACTION"&
+      _mxf_mxsmcrisk "$LV_ACTION"&
+      _mxf_mxdistribution "$LV_ACTION"&
+      _mxf_alert "$LV_ACTION"&
+      _mxf_federation "$LV_ACTION"&
+      _mxf_cls "$LV_ACTION"&
+      _mxf_mxml_task_osp "$LV_ACTION"&
+      _mxf_mdrs "$LV_ACTION"&
+      _mxf_vitlb "$LV_ACTION"&
+      _mxf_acmx "$LV_ACTION"&
+      _anzf_stp_bond_loader "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_cls "$LV_ACTION"
+      _mxf_mxml_task_osp "$LV_ACTION"
+      _mxf_federation "$LV_ACTION"
+      _mxf_statistics "$LV_ACTION"
+      _mxf_monitoring "$LV_ACTION"
+      _mxf_mxdistribution "$LV_ACTION"
+      _mxf_mxprocessing "$LV_ACTION"
+      _mxf_mxsmcrisk "$LV_ACTION"
+      _mxf_alert "$LV_ACTION"
+      _mxf_printsrv "$LV_ACTION"
+      _mxf_mxorchestrator "$LV_ACTION"
+      # _mxf_dms_collateralPerDep "$LV_ACTION"&
+      _mxf_mdrs "$LV_ACTION"
+      _mxf_vitlb "$LV_ACTION"
+      _mxf_acmx "$LV_ACTION" "$FUNCTION_FLAG"
+      _anzf_stp_bond_loader "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running core_primary on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_CORE {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_core_primary "$LV_ACTION"
+      _mxf_core_secondary "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_core_secondary "$LV_ACTION"
+      _mxf_core_primary "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_core_primary "$LV_ACTION"
+      _mxf_core_secondary "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running install_services on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+# this group is for VCS cluster, it returns status of osp service.
+function _mxf_mxml_task_osp {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_bosinit "$LV_ACTION"
+      _mxf_mxml_start_task "$LV_ACTION"
+      _mxf_osp "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_mxml_start_task "$LV_ACTION"&
+      _mxf_osp "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_osp "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running core_primary on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+function _mxf_mx {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ]; then
+    if [ "$LV_ACTION" == "start" ] || [ "$LV_ACTION" == "status" ]; then
+      _mxf_core_primary "$LV_ACTION"
+      _mxf_BL "$LV_ACTION"
+      _mxf_core_secondary "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_core_secondary "$LV_ACTION"
+      _mxf_BL "$LV_ACTION"
+      _mxf_core_primary "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running on multi server mode. Please use core_primary, core_secondary, bl_primary, bl_secondary instead of 'mx'"
+    setRc 1
+  fi
+}
+
+function _mxf_mlc_services {
+  typeset LV_ACTION=$1
+  if [ "$HOST_TYPE" == "SINGLE" ] || [ "$HOST_TYPE" == "CORE" ]; then
+    if [ "$LV_ACTION" == "start" ]; then
+      _mxf_mlc "$LV_ACTION"&
+      _mxf_lrb "$LV_ACTION"&
+      _mxf_collateral "$LV_ACTION"&
+      _mxf_sessionmgmt "$LV_ACTION"&
+      _mxf_inventory "$LV_ACTION"&
+      _mxf_mlclts "$LV_ACTION"&
+      _mxf_mlcassign "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "stop" ]; then
+      _mxf_mlc "$LV_ACTION"&
+      _mxf_lrb "$LV_ACTION"&
+      _mxf_collateral "$LV_ACTION"&
+      _mxf_sessionmgmt "$LV_ACTION"&
+      _mxf_inventory "$LV_ACTION"&
+      _mxf_mlclts "$LV_ACTION"&
+      _mxf_mlcassign "$LV_ACTION"&
+      mxWait "$LV_ACTION"
+    elif [ "$LV_ACTION" == "status" ]; then
+      _mxf_mlclts "$LV_ACTION"
+      _mxf_inventory "$LV_ACTION"
+      _mxf_sessionmgmt "$LV_ACTION"
+      _mxf_collateral "$LV_ACTION"
+      _mxf_lrb "$LV_ACTION"
+      _mxf_mlc "$LV_ACTION"
+      _mxf_mlcassign "$LV_ACTION"
+      mxWait "$LV_ACTION"
+    fi
+  else
+    logger $LOG_FILE $LOG_DESC "Error: You are running mlc_services on Non Core/Orchestration Layer."
+    setRc 1
+  fi
+}
+
+# --------------- END of Groups ----------------
+
+logger $LOG_FILE $LOG_DESC "Info: $APP_NAME Starting"
+logger $LOG_FILE $LOG_DESC "Info: Running Action '$ACTION' against Service/group '$SERVICE'"
+validateHost
+setRc $?
+
+if [ $RC -eq 0 ]; then
+  typeset function_name=_mxf_${SERVICE}
+  typeset type_name=`whence -v $function_name 2>/dev/null | cut -d' ' -f4`
+  typeset function_name_anz=_anzf_${SERVICE}
+  typeset type_name_anz=`whence -v $function_name_anz 2>/dev/null | cut -d' ' -f4`
+
+  if [ "$type_name" == "function" ]; then
+    if [ "$ACTION" == "start" ]; then
+      if ! systemctl is-active --quiet rngd; then
+        logger $LOG_FILE $LOG_DESC "Fatal: Rngd Service Not running on this server. Environment Cannot Start with encryption"
+        exit 1
+      fi
+      if [ $FORCESTART -eq 1 ]; then
+        logger $LOG_FILE $LOG_DESC "Info: Force Start Enabled, launchers will be re-registered even its already running"
+      fi
+      $function_name "start"
+      globalStatusKeys=""
+      $function_name "status"
+      if [ $? -eq 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Info: Service(s) Started Successfully"
+      else
+        logger $LOG_FILE $LOG_DESC "Error: Unable to Start one or more of selected service(s). Assuming Failure"
+        setRc 1
+      fi
+    elif [ "$ACTION" == "stop" ]; then
+      $function_name "stop"
+      globalStatusKeys=""
+      if [ "$function_name" == "_mxf_core_secondary" ] || [ "$function_name" == "_mxf_BL" ] || [ "$function_name" == "_mxf_acmx" ] || [ "$function_name" == "_mxf_jpmtrslb" ] || [ "$function_name" == "_mxf_clearstreamlb" ] || [ "$function_name" == "_mxf_euroclearlb" ] || [ "$function_name" == "_mxf_bnylb" ] || [ "$function_name" == "_mxf_echoMX3TradeSKYInsFX" ] || [ "$function_name" == "_mxf_echoMX3TradeSKYInsRT" ] || [ "$function_name" == "_mxf_echoMX3TradeSKYInsGlobal" ] || [ "$function_name" == "_mxf_echoMX3TradeEM" ]; then
+        $function_name "status" "1"
+      else
+        $function_name "status"
+      fi
+      getStatus "1"
+      if [ $? -eq 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Info: Service(s) Stopped Successfully"
+      else
+        logger $LOG_FILE $LOG_DESC "Error: Unable to Stop one or more of selected service(s). Assuming Failure"
+        setRc 1
+      fi
+    elif [ "$ACTION" == "restart" ]; then
+      $function_name "stop"
+      globalStatusKeys=""
+      if [ "$function_name" == "_mxf_core_secondary" ] || [ "$function_name" == "_mxf_BL" ] || [ "$function_name" == "_mxf_acmx" ] || [ "$function_name" == "_mxf_jpmtrslb" ] || [ "$function_name" == "_mxf_clearstreamlb" ] || [ "$function_name" == "_mxf_euroclearlb" ] || [ "$function_name" == "_mxf_bnylb" ] || [ "$function_name" == "_mxf_echoMX3TradeSKYInsFX" ] || [ "$function_name" == "_mxf_echoMX3TradeSKYInsRT" ] || [ "$function_name" == "_mxf_echoMX3TradeSKYInsGlobal" ] || [ "$function_name" == "_mxf_echoMX3TradeEM" ]; then
+        $function_name "status" "1"
+      else
+        $function_name "status"
+      fi
+      getStatus "1"
+      if [ $? -ne 0 ]; then
+        logger $LOG_FILE $LOG_DESC "Error: Unable to Stop one or more of selected service(s). Assuming Failure"
+        setRc 1
+      else
+        logger $LOG_FILE $LOG_DESC "Info: Service(s) Stopped Successfully"
+        logger $LOG_FILE $LOG_DESC "Info: Waiting 15 Sec before starting"
+        sleep 15
+        if [ $FORCESTART -eq 1 ]; then
+          logger $LOG_FILE $LOG_DESC "Info: Force Start Enabled, launchers will be re-registered even its already running"
+        fi
+        $function_name "start"
+        globalStatusKeys=""
+        $function_name "status"
+        if [ $? -eq 0 ]; then
+          logger $LOG_FILE $LOG_DESC "Info: Service(s) Started Successfully"
+        else
+          logger $LOG_FILE $LOG_DESC "Error: Unable to Start one or more of selected service(s). Assuming Failure"
+          setRc 1
+        fi
+      fi
+    elif [ "$ACTION" == "status" ]; then
+      globalStatusKeys=""
+      $function_name "status"
+      getStatus
+      if [ $? -ne 0 ]; then
+        setRc 1
+      fi
+    else
+      logger $LOG_FILE $LOG_DESC "Error: Invalid Action provided. '$ACTION'"
+      setRc 1
+    fi
+
+  # try _anzf_* functions, which don't fit the complicated start/stop logic above
+  elif [ "$type_name_anz" == "function" ]; then
+    case "$ACTION" in
+      start|stop|status)
+        $function_name_anz $ACTION
+        ;;
+      restart)
+        $function_name_anz stop && $function_name_anz start
+        ;;
+    esac
+  else
+    logger $LOG_FILE $LOG_DESC "Error: Invalid Service Name provided. '$SERVICE'"
+    setRc 1
+  fi
+fi
+
+if [ -f $local_rc_temp_file ]; then
+  rm $local_rc_temp_file >/dev/null 2>&1
+fi
+
+if [ $RC -eq 0 ]; then
+  logger $LOG_FILE $LOG_DESC "Info: Action '$ACTION' against '$SERVICE' Completed Successfully"
+else
+  logger $LOG_FILE $LOG_DESC "Error: Action '$ACTION' against '$SERVICE' Failed"
+fi
+
+if [ $VCS -eq 1 ]; then
+  logger $LOG_FILE $LOG_DESC "Info: Returning VCS Return Code"
+  if [ $RC -eq 0 ]; then
+    RC=110
+  else
+    RC=100
+  fi
+fi
+
+exit $RC
